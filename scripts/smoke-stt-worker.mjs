@@ -16,9 +16,9 @@
 // HuggingFace folder directly. Downloads are cached in the profile at
 // .local/stt-smoke-profile/ between runs.
 //
-// Other env knobs: STT_BACKEND overrides the worker's backend (e.g. "wasm"
-// to validate a model's graph without a GPU); STT_BROWSER=firefox runs in
-// Playwright Firefox; STT_HEADED=1 runs Chromium headed, which is what
+// Other env knobs: STT_ENGINE selects "parakeet" (default) or "cohere";
+// STT_BACKEND overrides the worker's backend (e.g. "wasm" to validate a
+// model's graph without a GPU); STT_BROWSER=firefox runs in Playwright Firefox; STT_HEADED=1 runs Chromium headed, which is what
 // reaches the real GPU on some Linux setups where headless only gets
 // SwiftShader or no adapter at all; STT_CHROMIUM_ARGS replaces the
 // Chromium GPU flags (space-separated).
@@ -71,7 +71,14 @@ window.runTest = async (paths) => {
   });
   worker.postMessage({
     type: "init",
-    config: { modelBaseUrl: paths.modelBaseAbsolute || (paths.modelBase ? new URL(paths.modelBase, location).href : null), ortWasmJsUrl: new URL(paths.ortJs, location).href, ortWasmBinaryUrl: new URL(paths.ortBinary, location).href, backend: paths.backend },
+    config: {
+      engine: paths.engine,
+      modelBaseUrl: paths.modelBaseAbsolute || (paths.modelBase ? new URL(paths.modelBase, location).href : null),
+      cohereTokenizerUrl: paths.cohereTokenizer ? new URL(paths.cohereTokenizer, location).href : null,
+      ortWasmJsUrl: new URL(paths.ortJs, location).href,
+      ortWasmBinaryUrl: new URL(paths.ortBinary, location).href,
+      backend: paths.backend,
+    },
   });
   await ready;
   window.log("worker ready");
@@ -246,9 +253,11 @@ try {
   const result = await page.evaluate((paths) => window.runTest(paths), {
     worker: toLocal("subtitles-worker.js"),
     vadBundle: toLocal("vad.js"),
+    cohereTokenizer: toLocal("cohere-tokenizer.json"),
     ortJs: toLocal("ort/ort-wasm-simd-threaded.asyncify.js"),
     ortBinary: toLocal("ort/ort-wasm-simd-threaded.asyncify.wasm"),
     vadAssets: toLocal("vad/"),
+    engine: process.env.STT_ENGINE || "parakeet",
     modelBase: modelPrefix || undefined,
     modelBaseAbsolute: process.env.STT_MODEL_BASE_URL || undefined,
     backend: process.env.STT_BACKEND || undefined,

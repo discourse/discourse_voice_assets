@@ -1,29 +1,37 @@
 // Bare specifier on purpose: the build aliases every "onnxruntime-web"
 // import (ours and parakeet.js's) to the native WebGPU EP entry, so both
 // share one runtime instance.
-import { env as ortEnv } from "onnxruntime-web";
+import * as ort from "onnxruntime-web";
 import { fromUrls } from "parakeet.js";
+import { loadCohereModel } from "./cohere-runner.js";
+import {
+  evictOtherModels,
+  fetchModelFile,
+  MODEL_CACHE,
+} from "./model-cache.js";
 
-// Dedicated Worker owning the Parakeet ASR model for live subtitles. The
-// main thread's SubtitlesManager sends one init message, then VAD-committed
-// utterance windows ({type:"transcribe"}); results come back as captions.
-// Protocol mirrors the noise-suppression worklet contract: init →
-// progress*/ready | error, so the UI can show download progress and flip
-// the toggle off on any failure.
+// Dedicated Worker owning the ASR model for live subtitles. The main thread's
+// SubtitlesManager sends one init message, then VAD-committed utterance
+// windows ({type:"transcribe"}); results come back as captions. Protocol
+// mirrors the noise-suppression worklet contract: init → progress*/ready |
+// error, so the UI can show download progress and flip the toggle off on any
+// failure.
 //
-// Model-agnostic: the caller picks the model by passing the base URL of a
-// directory holding the three files below (a Parakeet TDT export with a
-// single-file, MatMulNBits-quantized encoder). The encoder runs on WebGPU,
-// the decoder on single-threaded WASM — single-threaded on purpose:
-// multithreaded ort-wasm needs SharedArrayBuffer and therefore COOP/COEP
-// headers Discourse doesn't set.
-const MODEL_FILES = {
+// Supports two model families selected by `config.engine`:
+//   - "parakeet" (default): Parakeet TDT exports with a single-file,
+//     MatMulNBits-quantized encoder on WebGPU and int8 decoder on
+//     single-threaded WASM (multithreaded ort-wasm needs SharedArrayBuffer and
+//     therefore COOP/COEP headers Discourse doesn't set).
+//   - "cohere": Cohere Transcribe 2 / 2 Nano quantized ONNX exports with an
+//     externalized FastConformer encoder on WebGPU (fp16 when shader-f16 is
+//     available, fp32 fallback) and native WGSL GpuDecoder (ORT decoder.onnx
+//     fallback).
+const PARAKEET_FILES = {
   encoder: "encoder-model.onnx",
   decoder: "decoder_joint-model.int8.onnx",
   tokenizer: "vocab.txt",
 };
 const SAMPLE_RATE = 16000;
-const MODEL_CACHE = "resenha-stt-model";
 
 // Utterances shorter than this are VAD noise; transcribing them wastes an
 // encoder pass and tends to hallucinate short filler words.
@@ -61,167 +69,6 @@ const lastFinalUtterance = new Map();
 // older generation are discarded instead of transcribed.
 const speakerGeneration = new Map();
 
-// Cached files are stored as slices plus a small manifest written last (its
-// presence marks the copy complete). WebKit rejects multi-GB single Cache
-// API writes with QuotaExceededError long before the origin quota is
-// reached; slice-sized entries work in every engine and also avoid holding
-// the whole file in memory during the write.
-const CACHE_CHUNK_BYTES = 128 * 1024 * 1024;
-
-// The Cache API ignores URL fragments, so slice identity rides a query
-// parameter no origin server ever sees.
-const CACHE_KEY_PARAM = "resenha_cache";
-
-function cacheKey(url, suffix) {
-  return `${url}${url.includes("?") ? "&" : "?"}${CACHE_KEY_PARAM}=${suffix}`;
-}
-
-// Fetches one model file with a durable Cache API copy and streamed byte
-// progress, returning an object URL for fromUrls. The Cache API stores the
-// encoder weights on disk, so repeat enables skip the network even when the
-// HTTP cache has evicted them; if the cache is unavailable (quota, private
-// browsing) the fetch still works, just uncached.
-async function fetchModelFile(cache, url, filename) {
-  let blob = cache ? await readCachedFile(cache, url).catch(() => null) : null;
-  if (!blob && cache) {
-    try {
-      blob = await downloadIntoCache(cache, url, filename);
-    } catch {
-      // Quota or write failure part-way through; drop the partial copy and
-      // fall back to an uncached (in-memory) download.
-      await discardCachedFile(cache, url).catch(() => {});
-    }
-  }
-  blob ||= await downloadIntoMemory(url, filename);
-
-  return URL.createObjectURL(blob);
-}
-
-async function readCachedFile(cache, url) {
-  const manifestResponse = await cache.match(cacheKey(url, "manifest"));
-  if (!manifestResponse) {
-    return null;
-  }
-
-  const manifest = await manifestResponse.json();
-  const parts = [];
-  for (let index = 0; index < manifest.chunks; index++) {
-    const slice = await cache.match(cacheKey(url, index));
-    if (!slice) {
-      return null;
-    }
-    parts.push(await slice.blob());
-  }
-  // Blob composition references the cache's disk-backed slices; nothing
-  // multi-GB is materialized in memory here.
-  return new Blob(parts);
-}
-
-async function downloadIntoCache(cache, url, filename) {
-  // An interrupted earlier download (closed tab) can leave more slices than
-  // this download will write; stale higher-index slices must not survive.
-  await discardCachedFile(cache, url);
-
-  const reader = await openModelDownload(url, filename);
-
-  let chunkCount = 0;
-  let parts = [];
-  let partBytes = 0;
-
-  const flush = async () => {
-    await cache.put(cacheKey(url, chunkCount), new Response(new Blob(parts)));
-    chunkCount++;
-    parts = [];
-    partBytes = 0;
-  };
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-    parts.push(value);
-    partBytes += value.length;
-    reader.reportProgress();
-    if (partBytes >= CACHE_CHUNK_BYTES) {
-      await flush();
-    }
-  }
-  if (partBytes) {
-    await flush();
-  }
-
-  await cache.put(
-    cacheKey(url, "manifest"),
-    new Response(JSON.stringify({ chunks: chunkCount }))
-  );
-
-  const blob = await readCachedFile(cache, url);
-  if (!blob) {
-    throw new Error(`${filename} cache readback failed`);
-  }
-  return blob;
-}
-
-async function downloadIntoMemory(url, filename) {
-  const reader = await openModelDownload(url, filename);
-
-  const parts = [];
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-    parts.push(value);
-    reader.reportProgress();
-  }
-  return new Blob(parts);
-}
-
-async function openModelDownload(url, filename) {
-  const network = await fetch(url);
-  if (!network.ok) {
-    throw new Error(`${filename} fetch failed: ${network.status}`);
-  }
-
-  const total = Number(network.headers.get("content-length")) || 0;
-  const reader = network.body.getReader();
-  let loaded = 0;
-
-  return {
-    async read() {
-      const result = await reader.read();
-      loaded += result.value?.length || 0;
-      return result;
-    },
-    reportProgress() {
-      self.postMessage({ type: "progress", loaded, total, file: filename });
-    },
-  };
-}
-
-// Only one model is kept on disk: switching models (or mirrors) drops the
-// previous one's files, which would otherwise pin hundreds of MB to GBs of
-// origin storage nobody reads again.
-async function evictOtherModels(cache, urls) {
-  const wanted = new Set(urls);
-  for (const request of await cache.keys()) {
-    const url = new URL(request.url);
-    url.searchParams.delete(CACHE_KEY_PARAM);
-    if (!wanted.has(url.href)) {
-      await cache.delete(request);
-    }
-  }
-}
-
-async function discardCachedFile(cache, url) {
-  await cache.delete(cacheKey(url, "manifest"));
-  // Slices are contiguous from zero; stop at the first miss.
-  for (let index = 0; await cache.delete(cacheKey(url, index)); index++) {
-    // deletion happens in the condition
-  }
-}
-
 self.onmessage = (event) => {
   const message = event.data;
   if (message?.type === "init") {
@@ -240,9 +87,41 @@ function flushSpeaker({ roomId, userId }) {
   lastFinalUtterance.delete(speaker);
 }
 
+async function loadParakeetModel({ base, cache, backend, onProgress }) {
+  const urls = Object.fromEntries(
+    Object.entries(PARAKEET_FILES).map(([role, name]) => [
+      role,
+      new URL(`${base}/${name}`, self.location.href).href,
+    ])
+  );
+
+  if (cache) {
+    await evictOtherModels(cache, Object.values(urls)).catch(() => {});
+  }
+  const file = (role) =>
+    fetchModelFile(cache, urls[role], PARAKEET_FILES[role], (loaded, total) =>
+      onProgress({ loaded, total, file: PARAKEET_FILES[role] })
+    );
+
+  return fromUrls({
+    // Must be a mode parakeet.js maps to execution providers
+    // ("webgpu-hybrid"/"webgpu-strict"/"wasm"): the bare "webgpu" alias
+    // falls through its EP selection, leaving executionProviders empty,
+    // and onnxruntime-web then silently runs the encoder on the CPU EP.
+    backend: backend || "webgpu-hybrid",
+    cpuThreads: 1,
+    progress: ({ loaded, total, file: name }) =>
+      onProgress({ loaded, total, file: name }),
+    encoderUrl: await file("encoder"),
+    decoderUrl: await file("decoder"),
+    tokenizerUrl: await file("tokenizer"),
+    preprocessorBackend: "js",
+  });
+}
+
 async function initialize(config) {
   try {
-    if (!navigator.gpu) {
+    if (config.backend !== "wasm" && !navigator.gpu) {
       throw new Error("WebGPU is not available in this browser");
     }
     if (!config.modelBaseUrl) {
@@ -254,39 +133,39 @@ async function initialize(config) {
     // never applied, and it falls back to a jsdelivr CDN when env is unset.
     // The glue ships under a .js name — nginx serves .mjs as
     // application/octet-stream, which module imports hard-reject.
-    ortEnv.wasm.wasmPaths = {
+    ort.env.wasm.wasmPaths = {
       mjs: config.ortWasmJsUrl,
       wasm: config.ortWasmBinaryUrl,
     };
+    ort.env.wasm.numThreads = 1;
 
     const base = config.modelBaseUrl.replace(/\/$/, "");
-    const urls = Object.fromEntries(
-      Object.entries(MODEL_FILES).map(([role, name]) => [
-        role,
-        new URL(`${base}/${name}`, self.location.href).href,
-      ])
-    );
-
     const cache = await caches.open(MODEL_CACHE).catch(() => null);
-    if (cache) {
-      await evictOtherModels(cache, Object.values(urls)).catch(() => {});
-    }
-    const file = (role) => fetchModelFile(cache, urls[role], MODEL_FILES[role]);
+    const onProgress = ({ loaded, total, file }) =>
+      self.postMessage({ type: "progress", loaded, total, file });
 
-    model = await fromUrls({
-      // Must be a mode parakeet.js maps to execution providers
-      // ("webgpu-hybrid"/"webgpu-strict"/"wasm"): the bare "webgpu" alias
-      // falls through its EP selection, leaving executionProviders empty,
-      // and onnxruntime-web then silently runs the encoder on the CPU EP.
-      backend: config.backend || "webgpu-hybrid",
-      cpuThreads: 1,
-      progress: ({ loaded, total, file: name }) =>
-        self.postMessage({ type: "progress", loaded, total, file: name }),
-      encoderUrl: await file("encoder"),
-      decoderUrl: await file("decoder"),
-      tokenizerUrl: await file("tokenizer"),
-      preprocessorBackend: "js",
-    });
+    const engine = config.engine || "parakeet";
+    if (engine === "cohere") {
+      model = await loadCohereModel({
+        ort,
+        base,
+        tokenizerUrl: config.cohereTokenizerUrl,
+        cache,
+        backend: config.backend || "webgpu",
+        language: config.language ?? null,
+        mode: config.mode || "clean",
+        onProgress,
+      });
+    } else if (engine === "parakeet") {
+      model = await loadParakeetModel({
+        base,
+        cache,
+        backend: config.backend,
+        onProgress,
+      });
+    } else {
+      throw new Error(`unsupported STT engine: ${engine}`);
+    }
 
     // Warm-up: catches broken backends now and primes the WebGPU pipelines
     // so the first real caption isn't slow.
