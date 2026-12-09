@@ -1,50 +1,36 @@
 // Cohere Transcribe 2 / 2 Nano inference runner for the subtitles worker.
 //
-// Runs the quantized FastConformer encoder on ORT WebGPU (preferring fp16
-// activations when the adapter supports shader-f16, falling back to fp32),
-// and decodes with the native WGSL GpuDecoder (falling back to ORT's fused
-// decoder.onnx if the GPU decoder cannot initialize or when backend is "wasm").
-// Word-alignment heads (align.onnx) are not downloaded or executed.
+// WebGPU only: runs the quantized FastConformer encoder on ORT WebGPU
+// (preferring fp16 activations when the adapter supports shader-f16, falling
+// back to fp32 on WebGPU), and decodes with the native WGSL CohereGpuDecoder
+// (decoder.bin + decoder.json). Word-alignment heads (align.onnx) are not
+// downloaded or executed.
 
 import { logMel, SAMPLE_RATE, splitAudio } from "./cohere-features.js";
 import { CohereGpuDecoder } from "./cohere-gpu-decoder.js";
-import {
-  CohereTokenizer,
-  EOS_TOKEN,
-  hasRepetitionLoop,
-} from "./cohere-tokenizer.js";
+import { CohereTokenizer, EOS_TOKEN } from "./cohere-tokenizer.js";
 import { evictOtherModels, fetchModelBlob } from "./model-cache.js";
 
 const MAX_LENGTH = 512;
-const MAX_LAYERS = 32;
 
-function sessionOptions(device, gpuOutputs) {
+function encoderSessionOptions() {
   return {
-    executionProviders: [device],
+    executionProviders: ["webgpu"],
     logSeverityLevel: 3,
     graphOptimizationLevel: "all",
-    ...(device === "webgpu" && gpuOutputs.length
-      ? {
-          preferredOutputLocation: Object.fromEntries(
-            gpuOutputs.map((name) => [name, "gpu-buffer"])
-          ),
-        }
-      : {}),
+    preferredOutputLocation: {
+      cross_k: "gpu-buffer",
+      cross_v: "gpu-buffer",
+    },
   };
 }
 
-async function createSessionWithExternalData(
-  ort,
-  graphBlob,
-  dataFilename,
-  dataBlob,
-  options
-) {
+async function createEncoderSession(ort, graphBlob, dataFilename, dataBlob) {
   const graphBytes = new Uint8Array(await graphBlob.arrayBuffer());
   const dataUrl = URL.createObjectURL(dataBlob);
   try {
     return await ort.InferenceSession.create(graphBytes, {
-      ...options,
+      ...encoderSessionOptions(),
       externalData: [{ path: dataFilename, data: dataUrl }],
     });
   } finally {
@@ -57,7 +43,6 @@ export async function loadCohereModel({
   base,
   tokenizerUrl,
   cache,
-  backend = "webgpu",
   language = null,
   mode = "clean",
   onProgress,
@@ -66,24 +51,21 @@ export async function loadCohereModel({
     throw new Error("cohereTokenizerUrl is required for Cohere models");
   }
 
+  const adapter = await navigator.gpu?.requestAdapter?.().catch(() => null);
+  if (!adapter) {
+    throw new Error("WebGPU adapter is not available in this browser");
+  }
+
   const tokenizerResponse = await fetch(tokenizerUrl);
   if (!tokenizerResponse.ok) {
-    throw new Error(`cohere tokenizer fetch failed: ${tokenizerResponse.status}`);
+    throw new Error(
+      `cohere tokenizer fetch failed: ${tokenizerResponse.status}`
+    );
   }
   const tokenizer = new CohereTokenizer(await tokenizerResponse.json());
 
-  const wantWasm = backend === "wasm";
-  const adapter =
-    !wantWasm && "gpu" in navigator
-      ? await navigator.gpu.requestAdapter().catch(() => null)
-      : null;
-  if (!wantWasm && !adapter) {
-    throw new Error("WebGPU adapter is not available in this browser");
-  }
-  const device = adapter ? "webgpu" : "wasm";
-  const useF16 = device === "webgpu" && !!adapter.features?.has("shader-f16");
+  const useF16 = !!adapter.features?.has("shader-f16");
   let encoderFile = useF16 ? "encoder-fp16.onnx" : "encoder.onnx";
-  let useCustomDecoder = device === "webgpu";
 
   const modelUrl = (file) => new URL(`${base}/${file}`, self.location.href).href;
 
@@ -91,9 +73,8 @@ export async function loadCohereModel({
   const plannedFiles = [
     encoderFile,
     `${encoderFile}.data`,
-    ...(useCustomDecoder
-      ? ["decoder.json", "decoder.bin"]
-      : ["decoder.onnx", "decoder.onnx.data"]),
+    "decoder.json",
+    "decoder.bin",
   ];
   const keptUrls = new Set(plannedFiles.map(modelUrl));
 
@@ -102,7 +83,7 @@ export async function loadCohereModel({
   }
 
   const progressMap = new Map();
-  let expectedFiles = plannedFiles.length;
+  const expectedFiles = plannedFiles.length;
   let lastReportedPercent = -1;
   const reportCombined = (filename, loaded, total) => {
     progressMap.set(filename, { loaded, total });
@@ -138,23 +119,20 @@ export async function loadCohereModel({
     )
   );
 
-  // Keep cross K/V on the GPU when decoding on the GPU.
-  const encOutputs = device === "webgpu" ? ["cross_k", "cross_v"] : [];
   let encoder;
   try {
-    encoder = await createSessionWithExternalData(
+    encoder = await createEncoderSession(
       ort,
       blobs[encoderFile],
       `${encoderFile}.data`,
-      blobs[`${encoderFile}.data`],
-      sessionOptions(device, encOutputs)
+      blobs[`${encoderFile}.data`]
     );
   } catch (error) {
     if (encoderFile === "encoder.onnx") {
       throw error;
     }
     // Some browsers/drivers advertise shader-f16 but fail fp16 kernels; fall
-    // back to the fp32-activation encoder.
+    // back to the fp32-activation encoder on WebGPU.
     keptUrls.delete(modelUrl(encoderFile));
     keptUrls.delete(modelUrl(`${encoderFile}.data`));
     progressMap.delete(encoderFile);
@@ -164,69 +142,25 @@ export async function loadCohereModel({
       getBlob("encoder.onnx"),
       getBlob("encoder.onnx.data"),
     ]);
-    encoder = await createSessionWithExternalData(
+    encoder = await createEncoderSession(
       ort,
       fp32Graph,
       "encoder.onnx.data",
-      fp32Data,
-      sessionOptions(device, encOutputs)
+      fp32Data
     );
   }
 
-  const kvOutputs = [
-    "present_k",
-    "present_v",
-    ...[...Array(MAX_LAYERS).keys()].flatMap((i) => [
-      `present_k_${i}`,
-      `present_v_${i}`,
-    ]),
-  ];
+  const decMeta = JSON.parse(await blobs["decoder.json"].text());
+  const decBin = await blobs["decoder.bin"].arrayBuffer();
+  const gpuDevice = await ort.env.webgpu.device;
+  const gpuDecoder = await CohereGpuDecoder.create(
+    gpuDevice,
+    decMeta,
+    decBin,
+    MAX_LENGTH
+  );
 
-  let gpuDecoder = null;
-  let ortDecoder = null;
-
-  if (useCustomDecoder) {
-    try {
-      const decMeta = JSON.parse(await blobs["decoder.json"].text());
-      const decBin = await blobs["decoder.bin"].arrayBuffer();
-      const gpuDevice = await ort.env.webgpu.device;
-      gpuDecoder = await CohereGpuDecoder.create(
-        gpuDevice,
-        decMeta,
-        decBin,
-        MAX_LENGTH
-      );
-    } catch {
-      // Unexpected WebGPU limits or device-sharing failure: fall back to ORT's
-      // fused decoder graph.
-      useCustomDecoder = false;
-      keptUrls.delete(modelUrl("decoder.json"));
-      keptUrls.delete(modelUrl("decoder.bin"));
-      progressMap.delete("decoder.json");
-      progressMap.delete("decoder.bin");
-      const [decGraph, decData] = await Promise.all([
-        getBlob("decoder.onnx"),
-        getBlob("decoder.onnx.data"),
-      ]);
-      ortDecoder = await createSessionWithExternalData(
-        ort,
-        decGraph,
-        "decoder.onnx.data",
-        decData,
-        sessionOptions("webgpu", kvOutputs)
-      );
-    }
-  } else {
-    ortDecoder = await createSessionWithExternalData(
-      ort,
-      blobs["decoder.onnx"],
-      "decoder.onnx.data",
-      blobs["decoder.onnx.data"],
-      sessionOptions(device, kvOutputs)
-    );
-  }
-
-  // If a fallback occurred, drop the unused files from the cache as well.
+  // If encoder fell back from fp16 to fp32, drop the unused fp16 files too.
   if (cache) {
     await evictOtherModels(cache, [...keptUrls]).catch(() => {});
   }
@@ -252,24 +186,13 @@ export async function loadCohereModel({
     );
 
     let tokens;
-    if (gpuDecoder) {
-      try {
-        gpuDecoder.setCross(crossK.gpuBuffer, crossV.gpuBuffer, crossK.dims[2]);
-        tokens = await gpuDecoder.decode(prompt, { eos: EOS_TOKEN, maxLength });
-      } finally {
-        gpuDecoder.clearCross();
-        crossK.dispose?.();
-        crossV.dispose?.();
-      }
-    } else {
-      tokens = await decodeWithOrt(
-        ort,
-        ortDecoder,
-        crossK,
-        crossV,
-        prompt,
-        maxLength
-      );
+    try {
+      gpuDecoder.setCross(crossK.gpuBuffer, crossV.gpuBuffer, crossK.dims[2]);
+      tokens = await gpuDecoder.decode(prompt, { eos: EOS_TOKEN, maxLength });
+    } finally {
+      gpuDecoder.clearCross();
+      crossK.dispose?.();
+      crossV.dispose?.();
     }
 
     return tokenizer.decode(tokens).trim();
@@ -291,82 +214,4 @@ export async function loadCohereModel({
       return { text: parts.join(" ") };
     },
   };
-}
-
-async function decodeWithOrt(ort, decoder, crossK, crossV, prompt, maxLength) {
-  const layers = crossK.dims[0];
-  const meta = (name) => {
-    const entry = decoder.inputMetadata?.find?.((m) => m.name === name);
-    return entry?.isTensor ? entry.shape : undefined;
-  };
-  const [, kvHeads = 4, , headDim = 128] = meta("past_k_0") || [];
-  const empty = (shape) =>
-    new ort.Tensor("float32", new Float32Array(0), shape);
-
-  let cache = Object.fromEntries(
-    [...Array(layers).keys()].flatMap((i) => [
-      [`past_k_${i}`, empty([1, kvHeads, 0, headDim])],
-      [`past_v_${i}`, empty([1, kvHeads, 0, headDim])],
-    ])
-  );
-  let ids = prompt;
-  let past = 0;
-  const out = [];
-
-  try {
-    while (prompt.length + out.length < maxLength) {
-      const feed = {
-        input_ids: new ort.Tensor(
-          "int64",
-          BigInt64Array.from(ids, BigInt),
-          [1, ids.length]
-        ),
-        cross_k: crossK,
-        cross_v: crossV,
-        seqlens_k: new ort.Tensor(
-          "int32",
-          Int32Array.of(past + ids.length - 1),
-          [1]
-        ),
-        total_seq_len: new ort.Tensor(
-          "int32",
-          Int32Array.of(past + ids.length),
-          []
-        ),
-        ...cache,
-      };
-      const result = await decoder.run(feed);
-      past += ids.length;
-      for (const t of Object.values(cache)) {
-        t.dispose?.();
-      }
-      cache = Object.fromEntries(
-        Object.keys(cache).map((k) => [k, result[k.replace("past", "present")]])
-      );
-      const logits = result.logits.data;
-      let best = 0;
-      for (let i = 1; i < logits.length; i++) {
-        if (logits[i] > logits[best]) {
-          best = i;
-        }
-      }
-      result.logits.dispose?.();
-      if (best === EOS_TOKEN) {
-        break;
-      }
-      out.push(best);
-      if (hasRepetitionLoop(out)) {
-        break;
-      }
-      ids = [best];
-    }
-  } finally {
-    for (const t of Object.values(cache)) {
-      t.dispose?.();
-    }
-    crossK.dispose?.();
-    crossV.dispose?.();
-  }
-
-  return out;
 }

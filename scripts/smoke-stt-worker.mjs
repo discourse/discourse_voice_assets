@@ -17,8 +17,8 @@
 // .local/stt-smoke-profile/ between runs.
 //
 // Other env knobs: STT_ENGINE selects "parakeet" (default) or "cohere";
-// STT_BACKEND overrides the worker's backend (e.g. "wasm" to validate a
-// model's graph without a GPU); STT_BROWSER=firefox runs in Playwright Firefox; STT_HEADED=1 runs Chromium headed, which is what
+// STT_BACKEND overrides Parakeet's WebGPU backend mode (e.g. "webgpu-strict");
+// STT_BROWSER=firefox runs in Playwright Firefox; STT_HEADED=1 runs Chromium headed, which is what
 // reaches the real GPU on some Linux setups where headless only gets
 // SwiftShader or no adapter at all; STT_CHROMIUM_ARGS replaces the
 // Chromium GPU flags (space-separated).

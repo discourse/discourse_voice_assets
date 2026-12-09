@@ -24,8 +24,7 @@ import {
 //     therefore COOP/COEP headers Discourse doesn't set).
 //   - "cohere": Cohere Transcribe 2 / 2 Nano quantized ONNX exports with an
 //     externalized FastConformer encoder on WebGPU (fp16 when shader-f16 is
-//     available, fp32 fallback) and native WGSL GpuDecoder (ORT decoder.onnx
-//     fallback).
+//     available, fp32 fallback on WebGPU) and native WGSL GpuDecoder.
 const PARAKEET_FILES = {
   encoder: "encoder-model.onnx",
   decoder: "decoder_joint-model.int8.onnx",
@@ -121,7 +120,7 @@ async function loadParakeetModel({ base, cache, backend, onProgress }) {
 
 async function initialize(config) {
   try {
-    if (config.backend !== "wasm" && !navigator.gpu) {
+    if (!navigator.gpu) {
       throw new Error("WebGPU is not available in this browser");
     }
     if (!config.modelBaseUrl) {
@@ -151,7 +150,6 @@ async function initialize(config) {
         base,
         tokenizerUrl: config.cohereTokenizerUrl,
         cache,
-        backend: config.backend || "webgpu",
         language: config.language ?? null,
         mode: config.mode || "clean",
         onProgress,

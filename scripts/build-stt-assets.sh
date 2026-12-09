@@ -2,8 +2,8 @@
 #
 # Builds the speech-to-text assets behind live subtitles:
 #   1. subtitles-worker.js — parakeet.js + Cohere Transcribe 2 (native WGSL
-#      decoder + ORT fallback) + onnxruntime-web's native WebGPU EP entry
-#      bundled into a classic Worker script (esbuild)
+#      decoder) + onnxruntime-web's native WebGPU EP entry bundled into a
+#      classic Worker script (esbuild)
 #   2. vad.js — @ricky0123/vad-web (Silero VAD) + onnxruntime-web bundled as
 #      an ES module, dynamic-import()ed on the main thread
 #   3. cohere-tokenizer.json — minimal SentencePiece vocab + prompt IDs
